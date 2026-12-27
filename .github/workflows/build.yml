@@ -75,7 +75,7 @@ jobs:
           install: >-
             base-devel
             mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-jq
+            jq
             mingw-w64-x86_64-zstd
             unzip
             curl
@@ -140,10 +140,12 @@ jobs:
             enabling Claude AI to read and control your patch in real time.
 
             ### Installation
-            Download the `.vcvplugin` for your platform, place it in your Rack2 plugins folder and restart VCV Rack:
-            - **macOS:** `~/Documents/Rack2/plugins/`
-            - **Windows:** `%LOCALAPPDATA%\Rack2\plugins\`
-            - **Linux:** `~/.Rack2/plugins/`
+            Download the `.vcvplugin` for your platform. In VCV Rack choose **Help > Open user folder**,
+            put the file into the plugins folder below and restart VCV Rack:
+            - **Windows:** `plugins-win-x64`
+            - **macOS (Apple Silicon):** `plugins-mac-arm64`
+            - **macOS (Intel):** `plugins-mac-x64`
+            - **Linux:** `plugins-lin-x64`
 
             ### MCP Server + Claude Skill (required to use with Claude)
             The module alone starts the server. To connect it to Claude AI
