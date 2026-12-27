@@ -219,10 +219,32 @@ struct Sphere : widget::OpenGlWidget {
         if (!ok) { glDeleteProgram(program); program = 0; failed = true; }
     }
 
+    static void disc(NVGcontext* vg, float x, float y, float r, const NVGpaint& paint) {
+        nvgBeginPath(vg);
+        nvgCircle(vg, x, y, r);
+        nvgFillPaint(vg, paint);
+        nvgFill(vg);
+    }
+
+    // A lit sphere without OpenGL: glow, glass body, highlight.
+    void drawStill(NVGcontext* vg) {
+        float c = box.size.x * .5f, r = box.size.x * .36f;                           // 72 px visible
+        disc(vg, c, c, box.size.x * .5f, nvgRadialGradient(vg, c, c, r, box.size.x * .5f,
+             nvgRGBA(0xd8, 0x2a, 0x1e, 0x60), nvgRGBA(0xd8, 0x2a, 0x1e, 0)));
+        disc(vg, c, c, r, nvgRadialGradient(vg, c - r * .15f, c - r * .1f, r * .1f, r * 1.1f,
+             nvgRGB(0xff, 0x6a, 0x4a), nvgRGB(0x8c, 0x12, 0x0c)));
+        float hx = c - r * .42f, hy = c - r * .45f;
+        disc(vg, hx, hy, r * .3f, nvgRadialGradient(vg, hx, hy, 0.f, r * .3f,
+             nvgRGBA(0xff, 0xff, 0xff, 0xd0), nvgRGBA(0xff, 0xff, 0xff, 0)));
+    }
+
     void draw(const DrawArgs& args) override {
-        if (!failed) { FramebufferWidget::draw(args); return; }
+        // Module browser and library screenshots draw into a framebuffer of their own,
+        // where this nested OpenGL framebuffer stays empty.
+        if (!failed && !args.fb) { FramebufferWidget::draw(args); return; }
+        if (args.fb) { drawStill(args.vg); return; }
         nvgBeginPath(args.vg);
-        nvgCircle(args.vg, box.size.x * .5f, box.size.y * .5f, box.size.x * .36f);   // 72 px visible
+        nvgCircle(args.vg, box.size.x * .5f, box.size.y * .5f, box.size.x * .36f);
         nvgFillColor(args.vg, on > .5f ? nvgRGB(0xa8, 0x22, 0x1a) : nvgRGB(0x2a, 0x08, 0x08));
         nvgFill(args.vg);
     }
