@@ -38,9 +38,9 @@ To use Wabot with Claude you need:
 | **NTR_Wabot_MCP.py** | Python MCP server that bridges Claude Desktop to the module |
 | **NTR_Wabot_skill** | Claude skill with patch intelligence, signal topology reasoning, and workflow templates |
 
-Both are available exclusively at:
+Both are sold at:
 
-**[patreon.com/c/nevertrustrobots](https://www.patreon.com/c/nevertrustrobots)**
+**[nevertrustrobots.com](https://nevertrustrobots.com)**
 
 ---
 
@@ -79,4 +79,4 @@ The VCV Rack module source code is licensed under **GPL-3.0-only**.
 See [LICENSE](LICENSE) for details.
 
 The MCP Server and Claude Skill are proprietary —
-available at [patreon.com/c/nevertrustrobots](https://www.patreon.com/c/nevertrustrobots).
+available at [nevertrustrobots.com](https://nevertrustrobots.com).

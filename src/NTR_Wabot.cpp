@@ -1,5 +1,9 @@
 #include "NTR_Plugin.hpp"
 #include "lib/httplib.h"
+#include <tag.hpp>
+#include "kabelfarben.hpp"
+#include "anordnen.hpp"
+#include <map>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -105,6 +109,191 @@ static std::string freqToNote(float freq) {
 // ── Audio ring buffer (written by audio thread, snapshotted by HTTP thread) ───
 static const int AUDIO_BUF = 4096;  // power of 2, ~93ms @ 44100 Hz
 
+// ── Cable colors ─────────────────────────────────────────────────────────────
+// A new CableWidget is transparent black until someone sets its color.
+static void colorCable(CableWidget* cw) {
+    engine::Cable* c = cw->cable;
+    if (!c || !c->outputModule || !c->inputModule) return;
+    PortInfo* out = c->outputModule->outputInfos[c->outputId];
+    PortInfo* in  = c->inputModule->inputInfos[c->inputId];
+    unsigned rgb = signalColor(signalKind(out ? out->name : "", in ? in->name : ""));
+    cw->color = nvgRGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+}
+
+static NVGcolor cableColor(int64_t cableId) {
+    CableWidget* cw = APP->scene->rack->getCable(cableId);
+    return cw ? cw->color : nvgRGBA(0, 0, 0, 0);
+}
+
+// Menu commands: one Ctrl+Z brings all old colors back.
+static void colorAllCables(bool onlyBlack) {
+    history::ComplexAction* h = new history::ComplexAction;
+    h->name = "color cables by signal type";
+    for (CableWidget* cw : APP->scene->rack->getCompleteCables()) {
+        if (onlyBlack && cw->color.a > 0.f) continue;
+        NVGcolor old = cw->color;
+        colorCable(cw);
+        if (old.r == cw->color.r && old.g == cw->color.g && old.b == cw->color.b && old.a == cw->color.a) continue;
+        history::CableColorChange* change = new history::CableColorChange;
+        change->setCable(cw);
+        change->oldColor = old;
+        change->newColor = cw->color;
+        h->push(change);
+    }
+    if (h->isEmpty()) delete h;
+    else APP->history->push(h);
+}
+
+// ── Module placement (UI thread only) ────────────────────────────────────────
+typedef std::map<int64_t, math::Vec> Positions;
+
+static Positions snapshotPositions() {
+    Positions p;
+    for (int64_t id : APP->engine->getModuleIds()) {
+        ModuleWidget* mw = APP->scene->rack->getModule(id);
+        if (mw) p[id] = mw->box.pos;
+    }
+    return p;
+}
+
+// Two passes: park everything in empty rows far away, then set the targets,
+// so modules that swap places never collide with each other.
+static bool placeModules(const Positions& targets) {
+    int n = 0;
+    for (auto& t : targets) {
+        ModuleWidget* mw = APP->scene->rack->getModule(t.first);
+        if (mw) APP->scene->rack->requestModulePos(mw, math::Vec(0.f, -(float)(1000 + n++) * RACK_GRID_HEIGHT));
+    }
+    bool exact = true;
+    for (auto& t : targets) {
+        ModuleWidget* mw = APP->scene->rack->getModule(t.first);
+        if (!mw || APP->scene->rack->requestModulePos(mw, t.second)) continue;
+        APP->scene->rack->setModulePosNearest(mw, t.second);
+        exact = false;
+    }
+    return exact;
+}
+
+// Rack links whatever touches, so "expander" comes from the module's own tag.
+static bool isExpander(ModuleWidget* mw) {
+    static const int tagId = tag::findId("Expander");
+    plugin::Model* model = mw->module->model;
+    for (int t : model->tagIds)
+        if (t == tagId) return true;
+    // Several plugins leave the tag out (e.g. Stoermelder TransitEx).
+    std::string name = string::lowercase(model->slug + " " + model->name);
+    return name.find("xpander") != std::string::npos
+        || string::lowercase(model->description).find("expander for") != std::string::npos;
+}
+
+// Two modules that must stay side by side: touching, same plugin, one of them an expander.
+static bool glued(ModuleWidget* l, ModuleWidget* r) {
+    return std::fabs(l->box.pos.y - r->box.pos.y) < 1.f
+        && std::fabs(l->box.pos.x + l->box.size.x - r->box.pos.x) < 1.f
+        && l->module->model->plugin == r->module->model->plugin
+        && (isExpander(l) || isExpander(r));
+}
+
+// The module with its expanders, left to right.
+static std::vector<ModuleWidget*> chainOf(ModuleWidget* mw) {
+    std::vector<ModuleWidget*> all, chain = {mw};
+    for (int64_t id : APP->engine->getModuleIds()) {
+        ModuleWidget* m = APP->scene->rack->getModule(id);
+        if (m) all.push_back(m);
+    }
+    for (bool grown = true; grown;) {
+        grown = false;
+        for (ModuleWidget* m : all) {
+            if (std::find(chain.begin(), chain.end(), m) != chain.end()) continue;
+            if (glued(m, chain.front())) { chain.insert(chain.begin(), m); grown = true; }
+            else if (glued(chain.back(), m)) { chain.push_back(m); grown = true; }
+        }
+    }
+    return chain;
+}
+
+// Remove cables at an input (all, or only those from one output). Every removal goes into
+// Rack's history, otherwise older entries point at missing cables and Ctrl+Z crashes.
+static void removeCablesAt(PortWidget* inPort, int64_t outModId = -1, int outPortId = -1) {
+    history::ComplexAction* h = new history::ComplexAction;
+    h->name = "remove cables";
+    for (CableWidget* cw : APP->scene->rack->getCompleteCablesOnPort(inPort)) {
+        engine::Cable* c = cw->cable;
+        if (outModId >= 0 && !(c->outputModule->id == outModId && c->outputId == outPortId)) continue;
+        history::CableRemove* cr = new history::CableRemove;
+        cr->setCable(cw);
+        h->push(cr);
+        APP->scene->rack->removeCable(cw);
+        delete cw;
+    }
+    if (h->isEmpty()) delete h;
+    else APP->history->push(h);
+}
+
+// Records cables and module in `h`, then takes the module out of rack and engine.
+static void takeOutModule(ModuleWidget* mw, history::ComplexAction* h) {
+    engine::Module* m = mw->module;
+    mw->appendDisconnectActions(h);
+    history::ModuleRemove* mr = new history::ModuleRemove;
+    mr->setModule(mw);
+    h->push(mr);
+    APP->scene->rack->removeModule(mw);
+    APP->engine->removeModule(m);
+    // Memory intentionally NOT freed here (leak test — to isolate crash source)
+}
+
+// Put the block gapless at (x0, y) in the given order and push neighbours aside.
+static bool arrangeBlock(const std::vector<ModuleWidget*>& block, float x0, float y) {
+    Positions targets;
+    float x = x0;
+    for (ModuleWidget* mw : block) {
+        targets[mw->module->id] = math::Vec(x, y);
+        x += mw->box.size.x;
+    }
+    std::vector<ModuleWidget*> row;
+    for (auto& p : snapshotPositions())
+        if (!targets.count(p.first) && std::fabs(p.second.y - y) <= 1.f)
+            row.push_back(APP->scene->rack->getModule(p.first));
+    std::sort(row.begin(), row.end(), [](ModuleWidget* l, ModuleWidget* r) { return l->box.pos.x < r->box.pos.x; });
+    std::vector<std::vector<ModuleWidget*>> chains; std::vector<RowBox> boxes;
+    for (ModuleWidget* mw : row) {
+        if (!chains.empty() && glued(chains.back().back(), mw)) {
+            chains.back().push_back(mw); boxes.back().w += mw->box.size.x;
+        } else {
+            chains.push_back({mw}); boxes.push_back({mw->box.pos.x, mw->box.size.x});
+        }
+    }
+    std::vector<float> nx = makeRoom(boxes, x0, x - x0);
+    for (size_t i = 0; i < chains.size(); i++)
+        if (nx[i] != boxes[i].x)
+            for (ModuleWidget* mw : chains[i])
+                targets[mw->module->id] = math::Vec(mw->box.pos.x + nx[i] - boxes[i].x, y);
+    return placeModules(targets);
+}
+
+// Old positions of everything that moved since `before`; adds them to Rack's history (Ctrl+Z).
+static Positions recordMoves(const Positions& before, history::ComplexAction* h) {
+    Positions changed;
+    for (auto& p : before) {
+        ModuleWidget* mw = APP->scene->rack->getModule(p.first);
+        if (!mw || (mw->box.pos.x == p.second.x && mw->box.pos.y == p.second.y)) continue;
+        changed[p.first] = p.second;
+        history::ModuleMove* mm = new history::ModuleMove;
+        mm->moduleId = p.first; mm->oldPos = p.second; mm->newPos = mw->box.pos;
+        h->push(mm);
+    }
+    return changed;
+}
+
+static std::string positionJson(int64_t id) {
+    ModuleWidget* mw = APP->scene->rack->getModule(id);
+    if (!mw) return "{}";
+    return "{" + jStr("id") + ":" + std::to_string(id)
+         + "," + jStr("hp") + ":" + std::to_string((int)std::round(mw->box.pos.x / RACK_GRID_WIDTH))
+         + "," + jStr("row") + ":" + std::to_string((int)std::round(mw->box.pos.y / RACK_GRID_HEIGHT))
+         + "," + jStr("widthHp") + ":" + std::to_string((int)std::round(mw->box.size.x / RACK_GRID_WIDTH)) + "}";
+}
+
 struct AudioRingBuf {
     float            data[AUDIO_BUF] = {};
     std::atomic<int> head{0};         // total samples written; pos = head & (AUDIO_BUF-1)
@@ -137,13 +326,22 @@ struct CableJob {
 };
 struct AddModuleJob {
     std::string pluginSlug, modelSlug;
+    int64_t rightOf=-1;                                   // place directly right of this module
+    std::string placed;                                   // JSON of the final position
     std::atomic<bool> done{false}; bool success=false; int64_t newId=-1; std::string error;
 };
 struct DeleteModuleJob {
     int64_t moduleId;
     std::atomic<bool> done{false}; bool success=false; std::string error;
 };
+struct ArrangeJob {
+    std::vector<int64_t> ids;                             // wanted order, left to right
+    bool hasHp=false, hasRow=false; float hp=0.f; int row=0;
+    std::atomic<bool> done{false}; bool success=false; std::string error, placed;
+};
 struct MoveModuleJob {
+    bool hasRow=false; int row=0;
+    std::string placed;
     int64_t moduleId; float hp;
     std::atomic<bool> done{false}; bool success=false; std::string error;
 };
@@ -182,6 +380,8 @@ struct UndoAction {
     std::vector<POld> paramList;                          // PARAMS
     int64_t inModId=-1; int inPortId=-1;                  // CABLE_CLEAR target
     std::vector<std::array<int64_t,4>> cables;            // CABLE_RECONNECT: out,outPort,in,inPort
+    std::vector<NVGcolor> colors;                         // CABLE_RECONNECT: parallel to cables
+    std::map<int64_t, math::Vec> moves;                   // MOVE, DELETE_ADDED: old positions
     bool oldBypassed=false;
     std::string oldState;
     float oldX=0.f, oldY=0.f;
@@ -194,8 +394,13 @@ struct ParamEntry {
 struct ModuleEntry {
     int64_t id; std::string plugin, model;
     std::vector<ParamEntry> params;
-    float posX=0.f, posY=0.f;
+    float posX=0.f, posY=0.f, widthHp=0.f; int row=0;
 };
+
+static long long steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ── Nevertrustrobots Wabot Module ─────────────────────────────────────────────
 struct NTRWabot : Module {
@@ -205,6 +410,9 @@ struct NTRWabot : Module {
     enum LightId  { STATUS_R_LIGHT, STATUS_G_LIGHT, STATUS_B_LIGHT, LIGHTS_LEN };
 
     std::atomic<bool> serverRunning{false};
+    std::atomic<bool> portBusy{false};
+    std::atomic<bool> startRequested{false};
+    std::atomic<long long> lastRequestMs{0};           // last answered request
     httplib::Server   svr;
     std::thread       serverThread;
 
@@ -267,6 +475,7 @@ struct NTRWabot : Module {
     // Delete / Move job queues
     std::queue<std::shared_ptr<DeleteModuleJob>> deleteQueue; std::mutex deleteQueueMtx;
     std::queue<std::shared_ptr<MoveModuleJob>>   moveQueue;   std::mutex moveQueueMtx;
+    std::queue<std::shared_ptr<ArrangeJob>> arrangeQueue;   // guarded by moveQueueMtx
     std::queue<std::shared_ptr<BypassJob>>      bypassQueue;    std::mutex bypassQueueMtx;
     std::queue<std::shared_ptr<ModuleStateJob>> stateQueue;     std::mutex stateQueueMtx;
     std::queue<std::shared_ptr<PatchSaveJob>>   patchSaveQueue; std::mutex patchSaveQueueMtx;
@@ -284,7 +493,7 @@ struct NTRWabot : Module {
 
     // ── Audio thread: sample inputs into ring buffers ─────────────────────────
     void process(const ProcessArgs& args) override {
-        if (startTrig.process(params[START_PARAM].getValue() > 0.f)) startServer();
+        if (startTrig.process(params[START_PARAM].getValue() > 0.f)) startRequested = true;
 
         sampleRate = args.sampleRate;
 
@@ -397,7 +606,8 @@ struct NTRWabot : Module {
             e.plugin = (m->model && m->model->plugin) ? m->model->plugin->slug : "unknown";
             e.model  = m->model ? m->model->slug : "unknown";
             ModuleWidget* mw_pos = APP->scene->rack->getModule(ids[i]);
-            if (mw_pos) { e.posX = mw_pos->box.pos.x / RACK_GRID_WIDTH; e.posY = mw_pos->box.pos.y / RACK_GRID_WIDTH; }
+            if (mw_pos) { e.posX = mw_pos->box.pos.x / RACK_GRID_WIDTH; e.posY = mw_pos->box.pos.y / RACK_GRID_WIDTH;
+                          e.row = (int)std::round(mw_pos->box.pos.y / RACK_GRID_HEIGHT); e.widthHp = mw_pos->box.size.x / RACK_GRID_WIDTH; }
             for (size_t pi = 0; pi < m->params.size(); pi++) {
                 ParamEntry pe;
                 pe.value = m->params[pi].getValue();
@@ -422,6 +632,8 @@ struct NTRWabot : Module {
             json += jStr("bypassed") + ": " + (m->isBypassed() ? "true" : "false") + ", ";
             json += jStr("posX") + ": " + std::to_string(e.posX) + ", ";
             json += jStr("posY") + ": " + std::to_string(e.posY) + ", ";
+            json += jStr("row") + ": " + std::to_string(e.row) + ", ";
+            json += jStr("widthHp") + ": " + std::to_string(e.widthHp) + ", ";
 
             json += jStr("params") + ": [";
             for (size_t j = 0; j < m->params.size(); j++) {
@@ -497,6 +709,8 @@ struct NTRWabot : Module {
                      + jStr("bypassed") + ": " + (m->isBypassed() ? "true" : "false") + ", "
                      + jStr("posX") + ": " + std::to_string(e.posX) + ", "
                      + jStr("posY") + ": " + std::to_string(e.posY) + ", "
+                     + jStr("row") + ": " + std::to_string(e.row) + ", "
+                     + jStr("widthHp") + ": " + std::to_string(e.widthHp) + ", "
                      + jStr("polyOut") + ": " + std::to_string(maxOutCh) + ", "
                      + jStr("paramCount") + ": " + std::to_string(m->params.size()) + ", "
                      + jStr("inputCount") + ": " + std::to_string(m->inputs.size()) + ", "
@@ -657,7 +871,10 @@ struct NTRWabot : Module {
             ModuleWidget* inW =APP->scene->rack->getModule(job->inModId);
             engine::Module* src=APP->engine->getModule(job->outModId);
             engine::Module* dst=APP->engine->getModule(job->inModId);
-            if (outW&&inW&&src&&dst) {
+            // Ports first: a cable to a port that is not on the panel takes Rack down.
+            if (outW&&inW&&src&&dst && (!outW->getOutput((int)job->outPortId) || !inW->getInput((int)job->inPortId))) {
+                job->error="port not found (outPort="+std::to_string(job->outPortId)+" inPort="+std::to_string(job->inPortId)+")";
+            } else if (outW&&inW&&src&&dst) {
                 engine::Cable* c=new engine::Cable;
                 c->outputModule=src; c->outputId=(int)job->outPortId;
                 c->inputModule=dst;  c->inputId=(int)job->inPortId;
@@ -668,9 +885,10 @@ struct NTRWabot : Module {
                     APP->engine->removeCable(cw->releaseCable()); delete cw;
                     job->error="cable incomplete: port not found (outPort="+std::to_string(job->outPortId)+" inPort="+std::to_string(job->inPortId)+")";
                 } else {
-                    APP->scene->rack->addCable(cw); job->success=true;
+                    colorCable(cw); APP->scene->rack->addCable(cw); job->success=true;
                     UndoAction a; a.type=UndoAction::CABLE_CLEAR;
                     a.inModId=job->inModId; a.inPortId=(int)job->inPortId;
+                    a.cables.push_back({job->outModId,(int64_t)job->outPortId,job->inModId,(int64_t)job->inPortId});
                     a.label="connect cable -> module "+std::to_string(job->inModId)+" port "+std::to_string(job->inPortId);
                     pushUndo(std::move(a));
                 }
@@ -684,12 +902,14 @@ struct NTRWabot : Module {
                     for (int64_t cid : APP->engine->getCableIds()) {
                         engine::Cable* c = APP->engine->getCable(cid);
                         if (c && c->inputModule && c->inputModule->id==job->inModId
-                            && c->inputId==(int)job->inPortId && c->outputModule)
+                            && c->inputId==(int)job->inPortId && c->outputModule) {
                             a.cables.push_back({c->outputModule->id,(int64_t)c->outputId,
                                                 c->inputModule->id,(int64_t)c->inputId});
+                            a.colors.push_back(cableColor(cid));
+                        }
                     }
                     a.label="disconnect input port "+std::to_string(job->inPortId)+" on module "+std::to_string(job->inModId);
-                    APP->scene->rack->clearCablesOnPort(inPort);
+                    removeCablesAt(inPort);
                     if (!a.cables.empty()) pushUndo(std::move(a));
                     job->success=true;
                 }
@@ -698,20 +918,24 @@ struct NTRWabot : Module {
         } else { // REMOVE_OUTPUT — disconnect all cables from one output port
             // Collect input locations first, then remove (avoid modifying list while iterating)
             std::vector<std::pair<int64_t,int>> targets;
+            std::vector<NVGcolor> colors;
             for (int64_t cid : APP->engine->getCableIds()) {
                 engine::Cable* c = APP->engine->getCable(cid);
                 if (c && c->outputModule && c->outputModule->id==job->outModId
-                    && c->outputId==(int)job->outPortId && c->inputModule)
+                    && c->outputId==(int)job->outPortId && c->inputModule) {
                     targets.push_back({c->inputModule->id, c->inputId});
+                    colors.push_back(cableColor(cid));
+                }
             }
             UndoAction a; a.type=UndoAction::CABLE_RECONNECT;
+            a.colors=colors;
             for (auto& t : targets)
                 a.cables.push_back({job->outModId, job->outPortId, t.first, (int64_t)t.second});
             for (auto& t : targets) {
                 ModuleWidget* inW = APP->scene->rack->getModule(t.first);
                 if (!inW) continue;
                 PortWidget* inPort = inW->getInput(t.second);
-                if (inPort) APP->scene->rack->clearCablesOnPort(inPort);
+                if (inPort) removeCablesAt(inPort, job->outModId, (int)job->outPortId);
             }
             if (!a.cables.empty()) {
                 a.label="disconnect all cables from output "+std::to_string(job->outPortId)+" on module "+std::to_string(job->outModId);
@@ -727,9 +951,13 @@ struct NTRWabot : Module {
         { std::unique_lock<std::mutex> lk(addQueueMtx); if (!addQueue.empty()) { job=addQueue.front(); addQueue.pop(); } }
         if (!job) return;
         plugin::Model* model=plugin::getModel(job->pluginSlug,job->modelSlug);
+        ModuleWidget* ref = job->rightOf>=0 ? APP->scene->rack->getModule(job->rightOf) : NULL;
         if (!model) { job->error="model not found: "+job->pluginSlug+"/"+job->modelSlug; }
+        else if (job->rightOf>=0 && !ref) { job->error="rightOf: module not found"; }
         else {
             try {
+                Positions before = snapshotPositions();
+                if (ref) ref = chainOf(ref).back();          // never between a module and its expander
                 engine::Module* m=model->createModule(); APP->engine->addModule(m);
                 ModuleWidget* mw=model->createModuleWidget(m); APP->scene->rack->addModule(mw);
                 float sumX=0.f,sumY=0.f; int cnt=0;
@@ -740,10 +968,22 @@ struct NTRWabot : Module {
                 }
                 math::Vec target=cnt>0?math::Vec(sumX/cnt,sumY/cnt):math::Vec(0.f,0.f);
                 APP->scene->rack->setModulePosNearest(mw,target);
-                job->newId=m->id; job->success=true;
                 UndoAction a; a.type=UndoAction::DELETE_ADDED; a.moduleId=m->id;
+                if (ref) {
+                    arrangeBlock({mw}, ref->box.pos.x + ref->box.size.x, ref->box.pos.y);
+                    history::ComplexAction* h = new history::ComplexAction;
+                    h->name = "add module next to another";
+                    history::ModuleAdd* ha = new history::ModuleAdd;
+                    ha->setModule(mw);
+                    h->push(ha);
+                    a.moves = recordMoves(before, h);
+                    APP->history->push(h);
+                }
+                job->newId=m->id; job->success=true;
+                job->placed=positionJson(m->id);
                 a.label="add module "+job->pluginSlug+"/"+job->modelSlug;
                 pushUndo(std::move(a));
+                updateCache();
             } catch (std::exception& e) { job->error=e.what(); }
         }
         job->done=true;
@@ -755,12 +995,10 @@ struct NTRWabot : Module {
         if (!job) return;
         ModuleWidget* mw = APP->scene->rack->getModule(job->moduleId);
         if (!mw) { job->error="module not found"; job->done=true; return; }
-        engine::Module* m = mw->module;
-        // removeModule: disconnects cables + removes mw from scene (no engine removal)
-        APP->scene->rack->removeModule(mw);
-        // Remove module from engine
-        APP->engine->removeModule(m);
-        // Memory intentionally NOT freed here (leak test — to isolate crash source)
+        history::ComplexAction* h = new history::ComplexAction;
+        h->name = "delete module";
+        takeOutModule(mw, h);
+        APP->history->push(h);
         job->success=true; job->done=true;
     }
 
@@ -813,12 +1051,15 @@ struct NTRWabot : Module {
             case UndoAction::CABLE_CLEAR: {
                 ModuleWidget* inW = APP->scene->rack->getModule(a.inModId);
                 PortWidget* inPort = inW ? inW->getInput(a.inPortId) : NULL;
-                if (inPort) { APP->scene->rack->clearCablesOnPort(inPort); job->success=true; }
+                if (inPort && !a.cables.empty()) { removeCablesAt(inPort, a.cables[0][0], (int)a.cables[0][1]); job->success=true; }
                 else job->error="port gone";
                 break; }
             case UndoAction::CABLE_RECONNECT: {
                 job->success=true;
-                for (auto& cb : a.cables) {
+                history::ComplexAction* h = new history::ComplexAction;
+                h->name = "restore cables";
+                for (size_t i=0; i<a.cables.size(); ++i) {
+                    auto& cb = a.cables[i];
                     engine::Module* src=APP->engine->getModule(cb[0]);
                     engine::Module* dst=APP->engine->getModule(cb[2]);
                     ModuleWidget* outW=APP->scene->rack->getModule(cb[0]);
@@ -831,8 +1072,18 @@ struct NTRWabot : Module {
                     CableWidget* cw=new CableWidget;
                     cw->setCable(c);
                     if (!cw->isComplete()) { APP->engine->removeCable(cw->releaseCable()); delete cw; }
-                    else APP->scene->rack->addCable(cw);
+                    else {
+                        // Give the cable its old color back; color by type if it had none.
+                        if (i<a.colors.size() && a.colors[i].a>0.f) cw->color=a.colors[i];
+                        else colorCable(cw);
+                        APP->scene->rack->addCable(cw);
+                        history::CableAdd* ca = new history::CableAdd;
+                        ca->setCable(cw);
+                        h->push(ca);
+                    }
                 }
+                if (h->isEmpty()) delete h;
+                else APP->history->push(h);
                 break; }
             case UndoAction::BYPASS: {
                 engine::Module* m = APP->engine->getModule(a.moduleId);
@@ -848,21 +1099,25 @@ struct NTRWabot : Module {
                 else job->error="stored state unparsable";
                 break; }
             case UndoAction::MOVE: {
-                ModuleWidget* mw = APP->scene->rack->getModule(a.moduleId);
-                if (mw) { APP->scene->rack->setModulePosNearest(mw, math::Vec(a.oldX, a.oldY)); job->success=true; }
-                else job->error="module gone";
+                placeModules(a.moves);                       // skips modules deleted meanwhile
+                job->success=true;
                 break; }
             case UndoAction::DELETE_ADDED: {
+                Positions back = a.moves;
                 ModuleWidget* mw = APP->scene->rack->getModule(a.moduleId);
-                if (mw) {
-                    engine::Module* m = mw->module;
-                    APP->scene->rack->removeModule(mw);
-                    APP->engine->removeModule(m);
-                    job->success=true;
-                } else job->error="module gone";
+                history::ComplexAction* h = new history::ComplexAction;
+                h->name = "undo add module";
+                if (mw) { takeOutModule(mw, h); job->success=true; }
+                else job->error="module gone";
+                Positions before = snapshotPositions();
+                placeModules(back);
+                recordMoves(before, h);
+                if (h->isEmpty()) delete h;
+                else APP->history->push(h);
                 break; }
         }
         applyingUndo = false;
+        updateCache();                       // the next read must see the undone state
         job->label = a.label;
         job->done = true;
     }
@@ -873,13 +1128,57 @@ struct NTRWabot : Module {
         if (!job) return;
         ModuleWidget* mw = APP->scene->rack->getModule(job->moduleId);
         if (!mw) { job->error="module not found"; job->done=true; return; }
-        UndoAction a; a.type=UndoAction::MOVE; a.moduleId=job->moduleId;
-        a.oldX=mw->box.pos.x; a.oldY=mw->box.pos.y;
-        a.label="move module "+std::to_string(job->moduleId);
-        // RACK_GRID_WIDTH = 15px per HP
-        APP->scene->rack->setModulePosNearest(mw, math::Vec(job->hp * RACK_GRID_WIDTH, 0.f));
-        pushUndo(std::move(a));
+        Positions before = snapshotPositions();
+        float y = job->hasRow ? job->row * RACK_GRID_HEIGHT : mw->box.pos.y;
+        APP->scene->rack->setModulePosNearest(mw, math::Vec(job->hp * RACK_GRID_WIDTH, y));
+        finishMove(before, "move module "+std::to_string(job->moduleId), job->moduleId);
+        job->placed=positionJson(job->moduleId);
         job->success=true; job->done=true;
+    }
+
+    void finishMove(const Positions& before, const std::string& label, int64_t moduleId) {
+        history::ComplexAction* h = new history::ComplexAction;
+        h->name = "move modules";
+        UndoAction a; a.type=UndoAction::MOVE; a.moduleId=moduleId; a.label=label;
+        a.moves = recordMoves(before, h);
+        if (a.moves.empty()) { delete h; return; }
+        APP->history->push(h);
+        pushUndo(std::move(a));
+        updateCache();
+    }
+
+    void processArrangeQueue() {
+        std::shared_ptr<ArrangeJob> job;
+        { std::unique_lock<std::mutex> lk(moveQueueMtx); if (!arrangeQueue.empty()) { job=arrangeQueue.front(); arrangeQueue.pop(); } }
+        if (!job) return;
+        std::vector<ModuleWidget*> block;
+        for (int64_t id : job->ids) {
+            ModuleWidget* mw = APP->scene->rack->getModule(id);
+            if (!mw || std::find(block.begin(), block.end(), mw) != block.end()) {
+                job->error="module not found or listed twice: "+std::to_string(id); job->done=true; return;
+            }
+            block.push_back(mw);
+        }
+        if (block.empty()) { job->error="no module ids"; job->done=true; return; }
+        std::vector<ModuleWidget*> full;                     // expanders not in the list come along
+        for (ModuleWidget* mw : block)
+            for (ModuleWidget* m : chainOf(mw))
+                if ((m == mw || std::find(block.begin(), block.end(), m) == block.end())
+                    && std::find(full.begin(), full.end(), m) == full.end())
+                    full.push_back(m);
+        block = full;
+        // Without hp/row the block starts where its first module is now.
+        float x0 = job->hasHp ? job->hp * RACK_GRID_WIDTH : block[0]->box.pos.x;
+        float y  = job->hasRow ? job->row * RACK_GRID_HEIGHT : block[0]->box.pos.y;
+        Positions before = snapshotPositions();
+        bool exact = arrangeBlock(block, x0, y);
+        finishMove(before, "arrange "+std::to_string(block.size())+" modules", job->ids[0]);
+        job->placed="[";
+        for (size_t i=0; i<block.size(); ++i) job->placed += (i?",":"") + positionJson(block[i]->module->id);
+        job->placed+="]";
+        job->success=exact;
+        if (!exact) job->error="some modules could not take their exact position";
+        job->done=true;
     }
 
     void processBypassQueue() {
@@ -966,6 +1265,10 @@ struct NTRWabot : Module {
     void setupRoutes() {
         // Optional shared-secret auth: set NTR_WABOT_TOKEN in the environment
         // (both for VCV Rack and the MCP server) to require it on every request.
+        // "Connected" on the panel = an accepted request within the last minute.
+        svr.set_logger([this](const httplib::Request&, const httplib::Response& res){
+            if (res.status < 400) lastRequestMs = steadyMs();
+        });
         static const std::string token = wabotToken();
         if (!token.empty()) {
             svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res){
@@ -978,7 +1281,7 @@ struct NTRWabot : Module {
             });
         }
         svr.Get("/status", [this](const httplib::Request&, httplib::Response& res) {
-            std::string b = "{"+jStr("running")+": "+(serverRunning?"true":"false")+", "+jStr("port")+": "+std::to_string(wabotPort())+", "+jStr("version")+": "+jStr("2.10.0")+"}";
+            std::string b = "{"+jStr("running")+": "+(serverRunning?"true":"false")+", "+jStr("port")+": "+std::to_string(wabotPort())+", "+jStr("version")+": "+jStr(pluginInstance->version)+"}";
             res.set_content(b,"application/json");
         });
 
@@ -1152,8 +1455,15 @@ struct NTRWabot : Module {
                     for (int i = 0; i < AUDIO_BUF; i++)
                         buf[i] = audioRing[port].data[(h - AUDIO_BUF + i + AUDIO_BUF) & (AUDIO_BUF - 1)];
                 }
-                for (int i = 0; i < AUDIO_BUF; i++) sn.mean += buf[i];
-                sn.mean /= AUDIO_BUF;
+                // Hann-weighted: a plain mean over one ~93 ms window reads the partial periods
+                // of a loud bass note as DC (false "dc_offset" below ~100 Hz, measured).
+                double wSum = 0.0;
+                for (int i = 0; i < AUDIO_BUF; i++) {
+                    double w = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / (AUDIO_BUF - 1));
+                    sn.mean += w * buf[i];
+                    wSum += w;
+                }
+                sn.mean /= wSum;
                 float sumSq = 0.f;
                 sn.wbuf.resize(AUDIO_BUF);
                 for (int i = 0; i < AUDIO_BUF; i++) {
@@ -1422,9 +1732,10 @@ struct NTRWabot : Module {
         svr.Post("/modules", [this](const httplib::Request& r, httplib::Response& res){
             auto job=std::make_shared<AddModuleJob>();
             job->pluginSlug=parseStringField(r.body,"plugin"); job->modelSlug=parseStringField(r.body,"model");
+            job->rightOf=parseInt64Field(r.body,"rightOf");
             { std::unique_lock<std::mutex> lk(addQueueMtx); addQueue.push(job); }
             if (!waitDone(job,2000)) res.set_content("{\"error\":\"timeout\"}","application/json");
-            else if (job->success) res.set_content("{\"ok\":true,\"id\":"+std::to_string(job->newId)+"}","application/json");
+            else if (job->success) res.set_content("{\"ok\":true,\"id\":"+std::to_string(job->newId)+",\"position\":"+job->placed+"}","application/json");
             else res.set_content("{\"error\":"+jStr(job->error)+"}","application/json");
         });
 
@@ -1479,9 +1790,29 @@ struct NTRWabot : Module {
             auto job=std::make_shared<MoveModuleJob>();
             job->moduleId=std::stoll(r.matches[1].str());
             job->hp=parseFloatField(r.body,"hp");
+            if (r.body.find("\"row\"") != std::string::npos) { job->hasRow=true; job->row=(int)parseFloatField(r.body,"row"); }
             { std::unique_lock<std::mutex> lk(moveQueueMtx); moveQueue.push(job); }
             if (!waitDone(job)) res.set_content("{\"error\":\"timeout\"}","application/json");
-            else if (job->success) res.set_content("{\"ok\":true}","application/json");
+            else if (job->success) res.set_content("{\"ok\":true,\"position\":"+job->placed+"}","application/json");
+            else res.set_content("{\"error\":"+jStr(job->error)+"}","application/json");
+        });
+
+        // ── POST /modules/arrange — place modules side by side in a given order ─
+        // Body: {"ids":[..], "hp":optional, "row":optional}
+        svr.Post("/modules/arrange", [this](const httplib::Request& r, httplib::Response& res){
+            json_error_t jerr;
+            json_t* root = json_loads(r.body.c_str(), 0, &jerr);
+            auto job=std::make_shared<ArrangeJob>();
+            json_t* ids = root ? json_object_get(root, "ids") : NULL;
+            for (size_t i=0; i<json_array_size(ids); ++i) job->ids.push_back(json_integer_value(json_array_get(ids, i)));
+            json_t* hp = root ? json_object_get(root, "hp") : NULL;
+            json_t* row = root ? json_object_get(root, "row") : NULL;
+            if (json_is_number(hp))  { job->hasHp=true;  job->hp=(float)json_number_value(hp); }
+            if (json_is_number(row)) { job->hasRow=true; job->row=(int)json_number_value(row); }
+            if (root) json_decref(root);
+            { std::unique_lock<std::mutex> lk(moveQueueMtx); arrangeQueue.push(job); }
+            if (!waitDone(job,2000)) res.set_content("{\"error\":\"timeout\"}","application/json");
+            else if (job->success) res.set_content("{\"ok\":true,\"modules\":"+job->placed+"}","application/json");
             else res.set_content("{\"error\":"+jStr(job->error)+"}","application/json");
         });
 
@@ -1697,46 +2028,21 @@ struct NTRWabot : Module {
 
     void startServer() {
         if (serverRunning) return;
+        // Bind here, so that a taken port is visible instead of a silent OFF.
+        portBusy = !svr.bind_to_port("127.0.0.1", wabotPort());
+        if (portBusy) {
+            svr.stop();                              // lets the next START try again
+            WARN("Wabot: port %d is in use", wabotPort());
+            return;
+        }
         serverRunning=true;
-        serverThread=std::thread([this](){ svr.listen("127.0.0.1", wabotPort()); serverRunning=false; });
+        serverThread=std::thread([this](){ svr.listen_after_bind(); serverRunning=false; });
         serverThread.detach();
     }
     void stopServer() { if (!serverRunning) return; svr.stop(); serverRunning=false; }
 };
 
-// ── Colors ────────────────────────────────────────────────────────────────────
-static const NVGcolor WHITE = nvgRGB(255,255,255);
-static const NVGcolor DIM   = nvgRGB(80,80,80);
-static const NVGcolor GOLD  = nvgRGB(160,120,0);
-
-// ── Sphere (status orb) — layered NanoVG radial gradients ────────────────────
-static void drawSphere(NVGcontext* vg, float cx, float cy, float r, bool on) {
-    // Layer 1: black base
-    nvgBeginPath(vg); nvgCircle(vg, cx, cy, r);
-    nvgFillColor(vg, nvgRGB(0,0,0)); nvgFill(vg);
-
-    // Layer 2: body light — offset center, bright color → transparent at rim
-    float hx = cx - r*0.20f, hy = cy - r*0.24f;
-    NVGpaint body = nvgRadialGradient(vg, hx, hy, r*0.05f, r*1.35f,
-        on ? nvgRGBA(68,255,136,255) : nvgRGBA(255,68,34,255),
-        nvgRGBA(0,0,0,0));
-    nvgBeginPath(vg); nvgCircle(vg, cx, cy, r);
-    nvgFillPaint(vg, body); nvgFill(vg);
-
-    // Layer 3: rim shadow — transparent center → black at edge
-    NVGpaint rim = nvgRadialGradient(vg, cx, cy, r*0.45f, r,
-        nvgRGBA(0,0,0,0), nvgRGBA(0,0,0,210));
-    nvgBeginPath(vg); nvgCircle(vg, cx, cy, r);
-    nvgFillPaint(vg, rim); nvgFill(vg);
-
-    // Layer 4: specular highlight — top-left
-    float sx = cx - r*0.28f, sy = cy - r*0.32f;
-    NVGpaint spec = nvgRadialGradient(vg, sx, sy, 0.f, r*0.50f,
-        on ? nvgRGBA(180,255,200,100) : nvgRGBA(255,180,150,100),
-        nvgRGBA(0,0,0,0));
-    nvgBeginPath(vg); nvgCircle(vg, cx, cy, r);
-    nvgFillPaint(vg, spec); nvgFill(vg);
-}
+#include "panel_v3.hpp"
 
 // ── Widget ────────────────────────────────────────────────────────────────────
 struct NTRWabotWidget : ModuleWidget {
@@ -1753,6 +2059,8 @@ struct NTRWabotWidget : ModuleWidget {
         m->processAddQueue();
         m->processDeleteQueue();
         m->processMoveQueue();
+        m->processArrangeQueue();
+        if (m->startRequested.exchange(false)) m->startServer();
         m->processBypassQueue();
         m->processStateQueue();
         m->processPatchSaveQueue();
@@ -1760,66 +2068,68 @@ struct NTRWabotWidget : ModuleWidget {
         m->processUndoQueue();
     }
 
+    // Only on request: hand-patched cables are never recolored on their own.
+    void appendContextMenu(Menu* menu) override {
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuItem("Color black cables by signal type", "", []() { colorAllCables(true); }));
+        menu->addChild(createMenuItem("Recolor all cables by signal type", "", []() { colorAllCables(false); }));
+    }
+
+    math::Rect wordmark = math::Rect(Vec(16.f, 26.f), Vec(170.f, 19.f));
+    bool linkArmed = false;
+    math::Vec pressAt;
+
+    void onButton(const ButtonEvent& e) override {
+        ModuleWidget::onButton(e);
+        if (e.button != GLFW_MOUSE_BUTTON_LEFT || e.action != GLFW_PRESS) return;
+        linkArmed = e.getTarget() == this && wordmark.contains(e.pos) && !(e.mods & RACK_MOD_MASK);
+        pressAt = APP->scene->getMousePos();
+    }
+
+    void onDragEnd(const DragEndEvent& e) override {
+        if (linkArmed && e.button == GLFW_MOUSE_BUTTON_LEFT
+            && APP->scene->getMousePos().minus(pressAt).norm() < 4.f) v3::openWebsite();
+        linkArmed = false;
+        ModuleWidget::onDragEnd(e);
+    }
+
     NTRWabotWidget(NTRWabot* module) {
         setModule(module);
         setPanel(createPanel(asset::plugin(pluginInstance,"res/NTR_Wabot.svg")));
-        addChild(createWidget<ScrewBlack>(Vec(0,0)));
-        addChild(createWidget<ScrewBlack>(Vec(0,RACK_GRID_HEIGHT-RACK_GRID_WIDTH)));
+        for (float x : {0.f, box.size.x - RACK_GRID_WIDTH})
+            for (float y : {0.f, RACK_GRID_HEIGHT - RACK_GRID_WIDTH})
+                addChild(createWidget<ScrewSilver>(Vec(x, y)));
 
-        // Sphere replaces STATUS LED — drawn in draw()
-        addParam(createParamCentered<TL1105>(mm2px(Vec(23.f,77.f)), module, NTRWabot::START_PARAM));
+        v3::StateFn state = [module]() {
+            if (!module) return v3::OFF;
+            if (!module->serverRunning) return module->portBusy ? v3::BUSY : v3::OFF;
+            long long last = module->lastRequestMs;
+            return last && steadyMs() - last < 60000 ? v3::CONNECTED : v3::READY;
+        };
+
+        v3::Sphere* sphere = new v3::Sphere;
+        float side = 72.f / .72f;                           // 72 px visible
+        sphere->box = math::Rect(Vec(105.f - side / 2, 180.f - side / 2), Vec(side, side));
+        sphere->state = state;
+        addChild(sphere);
+
+        v3::StatusRow* row = new v3::StatusRow;
+        row->box = math::Rect(Vec(0.f, 0.f), box.size);
+        row->state = state;
+        row->port = std::to_string(wabotPort());
+        addChild(row);
+
+        v3::WordmarkLink* link = new v3::WordmarkLink;
+        link->box = wordmark;
+        addChild(link);
+
+        v3::StartButton* start = createParam<v3::StartButton>(Vec(16.f, 248.f), module, NTRWabot::START_PARAM);
+        start->state = state;
+        addParam(start);
 
         // Audio analysis inputs
-        addInput(createInputCentered<PJ301MPort>(mm2px(Vec(8.f,110.f)),  module, NTRWabot::AUDIO_IN_L));
-        addInput(createInputCentered<PJ301MPort>(mm2px(Vec(22.f,110.f)), module, NTRWabot::AUDIO_IN_R));
-    }
-
-    void draw(const DrawArgs& args) override {
-        ModuleWidget::draw(args);
-
-        // Read server state (false in preview / no module)
-        bool on = module ? static_cast<NTRWabot*>(module)->serverRunning.load() : false;
-
-        float cx = mm2px(Vec(15.24f,0.f)).x;
-        float lx = mm2px(Vec(4.5f,0.f)).x;
-
-        // ── Zone 1: Identity ──────────────────────────────────────────────────
-        // Sphere center y=17mm, r=7mm (bottom edge ≈ 24mm)
-        drawSphere(args.vg, cx, mm2px(Vec(0.f,17.f)).y, mm2px(Vec(0.f,7.f)).y, on);
-
-        std::shared_ptr<Font> font = APP->window->loadFont(
-            asset::plugin(pluginInstance,"res/fonts/NTR_Inter-SemiBold.ttf"));
-        if (!font) return;
-        nvgFontFaceId(args.vg, font->handle);
-        nvgTextAlign(args.vg, NVG_ALIGN_CENTER|NVG_ALIGN_MIDDLE);
-
-        // Text group centered between sphere bottom (24mm) and Port label (63mm) → midpoint 43.5mm
-        nvgFontSize(args.vg,18.f); nvgFillColor(args.vg,WHITE);
-        nvgText(args.vg, cx, mm2px(Vec(0.f,40.f)).y, "Wabot", NULL);
-
-        nvgFontSize(args.vg,7.8f); nvgFillColor(args.vg,WHITE);
-        nvgText(args.vg, cx, mm2px(Vec(0.f,49.f)).y, "nevertrustrobots", NULL);
-
-        // ── Zone 2: Control (y 60–80mm) ───────────────────────────────────────
-        nvgFontSize(args.vg,8.f);
-        nvgTextAlign(args.vg, NVG_ALIGN_LEFT|NVG_ALIGN_MIDDLE);
-        nvgFillColor(args.vg,DIM);
-        nvgText(args.vg, lx, mm2px(Vec(0.f,63.f)).y, "Port", NULL);
-        nvgTextAlign(args.vg, NVG_ALIGN_RIGHT|NVG_ALIGN_MIDDLE);
-        nvgFillColor(args.vg,WHITE);
-        nvgText(args.vg, mm2px(Vec(26.f,0.f)).x, mm2px(Vec(0.f,63.f)).y, "7777", NULL);
-
-        nvgTextAlign(args.vg, NVG_ALIGN_LEFT|NVG_ALIGN_MIDDLE);
-        nvgFillColor(args.vg,WHITE);
-        nvgText(args.vg, lx, mm2px(Vec(0.f,77.f)).y, "Start", NULL);
-
-        // ── Zone 3: Input (y 97–123mm) ────────────────────────────────────────
-        nvgFontSize(args.vg,7.f); nvgFillColor(args.vg,GOLD);
-        nvgTextAlign(args.vg, NVG_ALIGN_CENTER|NVG_ALIGN_MIDDLE);
-        nvgText(args.vg, mm2px(Vec(8.f,0.f)).x,  mm2px(Vec(0.f,100.f)).y, "L", NULL);
-        nvgText(args.vg, mm2px(Vec(22.f,0.f)).x, mm2px(Vec(0.f,100.f)).y, "R", NULL);
-        nvgFontSize(args.vg,5.5f); nvgFillColor(args.vg,nvgRGBA(160,120,0,128));
-        nvgText(args.vg, cx, mm2px(Vec(0.f,120.5f)).y, "Analyze", NULL);
+        addInput(createInputCentered<PJ301MPort>(Vec(28.f, 348.f), module, NTRWabot::AUDIO_IN_L));
+        addInput(createInputCentered<PJ301MPort>(Vec(68.f, 348.f), module, NTRWabot::AUDIO_IN_R));
     }
 };
 

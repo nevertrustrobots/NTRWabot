@@ -16,7 +16,7 @@ Please add my plugin to the VCV Library.
 - Plugin slug: NTRWabot
 - Source URL: https://github.com/nevertrustrobots/NTRWabot
 - License: GPL-3.0-only
-- Version: 2.9.6
+- Version: 2.12.0
 
 The plugin contains one module, "Wabot": an HTTP bridge that lets an AI
 assistant (Claude, via the Model Context Protocol) inspect and control the

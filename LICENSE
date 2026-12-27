@@ -22,4 +22,4 @@ NOTE: This license applies to the VCV Rack module source code only
 (src/, res/, plugin.json, Makefile).
 
 The MCP Server (mcp_server/) and Claude Skill are proprietary and
-distributed separately via https://www.patreon.com/c/nevertrustrobots
+distributed separately via https://nevertrustrobots.com

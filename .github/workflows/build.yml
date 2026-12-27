@@ -147,9 +147,9 @@ jobs:
 
             ### MCP Server + Claude Skill (required to use with Claude)
             The module alone starts the server. To connect it to Claude AI
-            you need the **MCP Server and the NTR_Wabot Skill** — available exclusively at:
+            you need the **MCP Server and the NTR_Wabot Skill** — available at:
 
-            **https://www.patreon.com/c/nevertrustrobots**
+            **https://nevertrustrobots.com**
 
           files: artifacts/*.vcvplugin
         env:
